@@ -18,7 +18,7 @@ RUN case "$TARGETARCH" in \
       arm64) ARCH=aarch64 ;; \
       *) echo "unsupported TARGETARCH: $TARGETARCH" >&2; exit 1 ;; \
     esac \
- && pip install --no-cache-dir --target /deps \
+ && pip install --no-cache-dir --no-compile --target /deps \
       --platform "musllinux_1_2_${ARCH}" \
       --python-version 3.12 \
       --implementation cp \
