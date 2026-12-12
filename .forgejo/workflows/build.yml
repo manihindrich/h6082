@@ -16,6 +16,9 @@
 #                                     that has a v* tag is skipped (the tag run versions it)
 #   The image is always pushed as :<commit sha>; a version also gets :X.Y.Z and :latest.
 #
+# After a new version is published, the deploy workflow of the infra repository is
+# started, which pulls :latest on the servers (secret NESTOR_WRITE_REPOSITORY).
+#
 # Requires the secret HINDRICH_WRITE_PACKAGE: an access token with the write:package
 # scope, belonging to the owner of the image.
 name: build
@@ -131,6 +134,7 @@ jobs:
         run: docker rm -f "h6082-smoke-${{ github.run_id }}" || true
 
       - name: Version tags
+        id: version
         env:
           REF_TYPE: ${{ github.ref_type }}
           REF_NAME: ${{ github.ref_name }}
@@ -169,6 +173,23 @@ jobs:
           # :latest always points to the most recently released version
           crane tag "$IMAGE:${{ github.sha }}" latest
           echo "Published: $IMAGE:$VERSION (+ :latest)"
+          echo "published=true" >> "$GITHUB_OUTPUT"
+
+      # Deploys the new :latest to the servers (repo 6082.private/docker-infra-deploy).
+      # Requires the secret NESTOR_WRITE_REPOSITORY: a token of the bot account with
+      # the write:repository scope and write access to the infra repository.
+      - name: Trigger infra deploy
+        if: steps.version.outputs.published == 'true'
+        env:
+          NESTOR_WRITE_REPOSITORY: ${{ secrets.NESTOR_WRITE_REPOSITORY }}
+        run: |
+          set -e
+          [ -n "$NESTOR_WRITE_REPOSITORY" ] || { echo "::error::Missing secret NESTOR_WRITE_REPOSITORY"; exit 1; }
+          curl -fsS -X POST \
+            -H "Authorization: token $NESTOR_WRITE_REPOSITORY" \
+            -H "Content-Type: application/json" -d '{"ref":"master"}' \
+            https://code.nolog.cz/api/v1/repos/6082.private/docker-infra-deploy/actions/workflows/deploy.yml/dispatches
+          echo "Infra deploy triggered"
 
       - name: Local image cleanup
         if: always()
