@@ -2,3 +2,6 @@
 *
 !app/
 !Dockerfile
+# no bytecode caches (they embed local build paths)
+**/__pycache__
+**/*.pyc

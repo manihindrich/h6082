@@ -1,0 +1,172 @@
+# Builds the multi-arch (linux/amd64 + linux/arm64) image, smoke-tests it and
+# publishes it to the Forgejo container registry.
+#
+# The Dockerfile cross-builds without emulation (no QEMU): every RUN executes on the
+# build host's own platform, so both architectures are built with plain
+# `docker build --platform`. The per-arch images are then joined into one
+# multi-arch index with crane, purely through the registry API.
+#
+# Runs on push to master, on v* tags and manually (Actions -> build -> Run workflow).
+#
+# Versioning:
+#   - git tag vX.Y.Z               -> version X.Y.Z
+#   - manual run with "version"    -> the given version
+#   - otherwise                    -> highest X.Y.Z in the registry + 1 in the last
+#                                     number (the first one is 1.0.0); on push, a commit
+#                                     that has a v* tag is skipped (the tag run versions it)
+#   The image is always pushed as :<commit sha>; a version also gets :X.Y.Z and :latest.
+#
+# Requires the secret HINDRICH_WRITE_PACKAGE: an access token with the write:package
+# scope, belonging to the owner of the image.
+name: build
+
+on:
+  push:
+    branches: [master]
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version X.Y.Z (empty = automatic, +1 in the last number)"
+        required: false
+        default: ""
+
+# concurrent runs could compute the same version number
+concurrency:
+  group: build-${{ github.repository }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: sh
+
+env:
+  REGISTRY: code.nolog.cz
+  IMAGE: code.nolog.cz/hindrich/h6082
+  REGISTRY_USER: hindrich
+  CRANE_VERSION: v0.22.1
+  DOCKER_BUILDKIT: "1"
+
+jobs:
+  image:
+    runs-on: docker
+    container:
+      image: docker:cli
+      volumes:
+        - /var/run/docker.sock:/var/run/docker.sock
+    steps:
+      - name: Tools
+        run: apk add --no-cache git nodejs curl tar   # nodejs for actions/checkout
+
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0    # needed to look up git tags on the commit
+
+      - name: Install crane
+        run: |
+          set -e
+          case "$(uname -m)" in
+            x86_64) arch=x86_64 ;;
+            aarch64) arch=arm64 ;;
+            *) echo "::error::Unsupported architecture $(uname -m)"; exit 1 ;;
+          esac
+          file="go-containerregistry_Linux_${arch}.tar.gz"
+          url="https://github.com/google/go-containerregistry/releases/download/${CRANE_VERSION}"
+          cd /tmp
+          curl -fsSLO "$url/$file"
+          curl -fsSL "$url/checksums.txt" | grep " $file\$" | sha256sum -c -
+          tar -xzf "$file" -C /usr/local/bin crane
+          crane version
+
+      - name: Registry login
+        env:
+          HINDRICH_WRITE_PACKAGE: ${{ secrets.HINDRICH_WRITE_PACKAGE }}
+        run: |
+          set -e
+          [ -n "$HINDRICH_WRITE_PACKAGE" ] || { echo "::error::Missing secret HINDRICH_WRITE_PACKAGE"; exit 1; }
+          echo "$HINDRICH_WRITE_PACKAGE" | docker login "$REGISTRY" -u "$REGISTRY_USER" --password-stdin
+          echo "$HINDRICH_WRITE_PACKAGE" | crane auth login "$REGISTRY" -u "$REGISTRY_USER" --password-stdin
+
+      - name: Build and push (amd64 + arm64)
+        run: |
+          set -e
+          docker version --format 'server {{.Server.Version}}'
+          docker buildx version || echo "buildx plugin not available (the daemon's built-in BuildKit is used)"
+          for arch in amd64 arm64; do
+            docker build --platform "linux/$arch" --build-arg REVISION="${{ github.sha }}" -t "$IMAGE:build-$arch" .
+            docker push "$IMAGE:build-$arch"
+          done
+          # Join by platform manifest digest: with the containerd image store the pushed
+          # tag may itself be an index, and appending an index would nest it.
+          args=""
+          for arch in amd64 arm64; do
+            digest=$(crane digest --platform "linux/$arch" "$IMAGE:build-$arch")
+            args="$args -m $IMAGE@$digest"
+          done
+          crane index append $args -t "$IMAGE:${{ github.sha }}"
+          crane manifest "$IMAGE:${{ github.sha }}"
+
+      - name: Smoke test (amd64)
+        run: |
+          set -e
+          name="h6082-smoke-${{ github.run_id }}"
+          docker run -d --name "$name" -e H6082_READONLY=1 "$IMAGE:build-amd64"
+          ok=0
+          for i in $(seq 1 20); do
+            if docker exec "$name" wget -qO- http://127.0.0.1:8080/healthz >/dev/null 2>&1; then ok=1; break; fi
+            sleep 1
+          done
+          if [ "$ok" != 1 ]; then
+            echo "::error::Health check failed"
+            docker logs "$name" || true
+            exit 1
+          fi
+          echo "Health check OK"
+
+      - name: Smoke test cleanup
+        if: always()
+        run: docker rm -f "h6082-smoke-${{ github.run_id }}" || true
+
+      - name: Version tags
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_VERSION: ${{ github.event.inputs.version }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          set -e
+          existing=$(crane ls "$IMAGE" | grep -E '^[0-9]+\.[0-9]+\.[0-9]+$' | sort -t. -k1,1n -k2,2n -k3,3n || true)
+
+          if [ "$REF_TYPE" = "tag" ]; then
+            VERSION="${REF_NAME#v}"
+            echo "Version from git tag $REF_NAME"
+          elif [ -n "$INPUT_VERSION" ]; then
+            VERSION="${INPUT_VERSION#v}"
+            echo "Version given manually"
+          else
+            if [ "$EVENT_NAME" = "push" ] && git tag --points-at HEAD | grep -qE '^v[0-9]'; then
+              echo "Commit has a git tag ($(git tag --points-at HEAD | grep -E '^v[0-9]' | head -1)), the tag run assigns the version - skipping."
+              exit 0
+            fi
+            last=$(echo "$existing" | tail -1)
+            if [ -z "$last" ]; then
+              VERSION=1.0.0
+            else
+              VERSION="${last%.*}.$(( ${last##*.} + 1 ))"
+            fi
+            echo "Automatic version (last: ${last:-none})"
+          fi
+
+          echo "$VERSION" | grep -qE '^[0-9]+\.[0-9]+\.[0-9]+$' || { echo "::error::Invalid version '$VERSION', expected X.Y.Z"; exit 1; }
+          if echo "$existing" | grep -qx "$VERSION"; then
+            echo "::error::Version $VERSION already exists in the registry"; exit 1
+          fi
+
+          crane tag "$IMAGE:${{ github.sha }}" "$VERSION"
+          # :latest always points to the most recently released version
+          crane tag "$IMAGE:${{ github.sha }}" latest
+          echo "Published: $IMAGE:$VERSION (+ :latest)"
+
+      - name: Local image cleanup
+        if: always()
+        run: docker image rm "$IMAGE:build-amd64" "$IMAGE:build-arm64" || true

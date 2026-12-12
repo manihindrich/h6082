@@ -1,14 +1,33 @@
 # syntax=docker/dockerfile:1
-FROM python:3.12-alpine
+#
+# Multi-arch (linux/amd64 + linux/arm64) build WITHOUT emulation (no QEMU).
+# Everything that needs a RUN happens in the `prep` stage, which always runs on the
+# build host's own platform ($BUILDPLATFORM). pip downloads wheels for the target
+# platform (--platform), so nothing is executed for the target architecture.
+# The final stage only COPYs files and sets metadata - it has no RUN instruction.
 
-ENV PYTHONDONTWRITEBYTECODE=1 \
-    PYTHONUNBUFFERED=1
+FROM --platform=$BUILDPLATFORM python:3.12-alpine AS prep
 
-RUN pip install --no-cache-dir \
+# set by buildx: amd64 | arm64
+ARG TARGETARCH
+
+# Python dependencies for the target architecture (pymdown-extensions pulls PyYAML,
+# which ships compiled wheels - hence --platform and --only-binary).
+RUN case "$TARGETARCH" in \
+      amd64) ARCH=x86_64 ;; \
+      arm64) ARCH=aarch64 ;; \
+      *) echo "unsupported TARGETARCH: $TARGETARCH" >&2; exit 1 ;; \
+    esac \
+ && pip install --no-cache-dir --target /deps \
+      --platform "musllinux_1_2_${ARCH}" \
+      --python-version 3.12 \
+      --implementation cp \
+      --only-binary=:all: \
       markdown==3.7 \
       pymdown-extensions==10.12 \
       pygments==2.18.0 \
-      defusedxml==0.7.1
+      defusedxml==0.7.1 \
+      pyyaml==6.0.4
 
 WORKDIR /app
 
@@ -22,9 +41,23 @@ ADD --chmod=644 --checksum=sha256:3a013466c0eee979fb9d42c2d7a8887cd3645dc8b897cf
 
 COPY app/ /app/
 
-# code is read-only; runs as an unprivileged user (compose overrides it with the UID from .env)
-RUN chmod -R a+rX,go-w /app && adduser -D -H -u 10001 app
-USER app
+# code and dependencies are read-only
+RUN chmod -R a+rX,go-w /app /deps
+
+
+FROM python:3.12-alpine
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PYTHONPATH=/deps
+
+WORKDIR /app
+
+COPY --from=prep /deps /deps
+COPY --from=prep /app /app
+
+# unprivileged user (compose overrides it with the UID from .env anyway)
+USER 10001:10001
 
 EXPOSE 8080
 HEALTHCHECK --interval=60s --timeout=3s CMD wget -qO- http://127.0.0.1:8080/healthz >/dev/null || exit 1
