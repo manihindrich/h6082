@@ -106,11 +106,14 @@ jobs:
           crane index append $args -t "$IMAGE:${{ github.sha }}"
           crane manifest "$IMAGE:${{ github.sha }}"
 
-      - name: Smoke test (amd64)
+      - name: Smoke test (host architecture)
         run: |
           set -e
           name="h6082-smoke-${{ github.run_id }}"
-          docker run -d --name "$name" -e H6082_READONLY=1 "$IMAGE:build-amd64"
+          # only the host's own architecture runs without emulation
+          arch=$(docker version --format '{{.Server.Arch}}')
+          echo "Testing linux/$arch"
+          docker run -d --name "$name" -e H6082_READONLY=1 "$IMAGE:build-$arch"
           ok=0
           for i in $(seq 1 20); do
             if docker exec "$name" wget -qO- http://127.0.0.1:8080/healthz >/dev/null 2>&1; then ok=1; break; fi
